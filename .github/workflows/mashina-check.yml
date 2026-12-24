@@ -1,0 +1,161 @@
+name: Check MASHINA TrueNAS package
+on:
+  workflow_dispatch:
+  push:
+    branches: [check/mashina-1.23.0]
+permissions:
+  contents: read
+jobs:
+  test:
+    if: github.repository == 'kosavan/apps'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build the release candidate on this isolated runner
+        uses: actions/checkout@v7
+        with:
+          repository: kosavan/mashina
+          ref: 258d83d802aef488f9f748ad8866c78149558445
+          path: candidate-source
+          persist-credentials: false
+      - run: |
+          test "$(git -C candidate-source rev-parse HEAD)" = 258d83d802aef488f9f748ad8866c78149558445
+          docker build --quiet -t ghcr.io/kosavan/mashina:1.23.0 candidate-source
+      - name: Verify the two installs using the catalog tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          """Run from a clean Linux TrueNAS apps checkout with Docker, Compose v2, PyYAML, jq and openssl."""
+          from contextlib import closing
+          from http.client import HTTPConnection
+          from pathlib import Path
+          import json
+          import os
+          import re
+          import secrets
+          import subprocess
+          import sys
+          import tempfile
+
+          import yaml
+
+
+          def run(label, *cmd):
+              # The catalog CLI prints Compose YAML and can dump the entire container environment.
+              # Do not forward those outputs, not even on errors.
+              print(label, flush=True)
+              completed = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+              if completed.returncode:
+                  message = completed.stdout.decode(errors="replace").lower()
+                  reason = "command failed"
+                  for marker in (
+                      "metadata of [community/mashina] is not up to date",
+                      "port is already allocated", "no space left on device",
+                      "failed to pull", "failed to render", "manifest unknown",
+                      "permission denied", "unhealthy", "timed out", "duplicate ports",
+                      "unauthorized", "cannot connect to the docker daemon",
+                  ):
+                      if marker in message:
+                          reason = marker
+                          break
+                  raise SystemExit(f"{label}: {reason} (exit {completed.returncode})")
+              return completed.stdout
+
+
+          def check_install(fixture, base):
+              settings = yaml.safe_load(fixture.read_text())
+              project = "mashinaqa" + secrets.token_hex(7)
+              settings["ix_volumes"]["data"] = f"/opt/tests/mnt/mashina/{project}"
+              code, password = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+              settings["mashina"]["setup_code"] = code
+              port = settings["network"]["web_port"]["port_number"]
+              public_url = settings["mashina"]["public_url"]
+              origin = public_url or f"http://127.0.0.1:{port}"
+              rendered = base / "templates/rendered/docker-compose.yaml"
+              compose = ["docker", "compose", "-p", project, "-f", str(rendered)]
+
+              def request(endpoint, data=None, expect=200, browser_origin=origin):
+                  with closing(HTTPConnection("127.0.0.1", port, timeout=10)) as c:
+                      c.request(
+                          "POST" if data else "GET",
+                          "/api/v1/" + endpoint,
+                          body=json.dumps(data) if data else None,
+                          headers={"Content-Type": "application/json", "Origin": browser_origin},
+                      )
+                      response = c.getresponse()
+                      assert response.status == expect, (endpoint, response.status, expect)
+                      if data and expect == 200:
+                          cookie = response.getheader("set-cookie", "")
+                          assert "HttpOnly" in cookie and ("; Secure" in cookie) == bool(public_url)
+                      return json.load(response)
+
+              with tempfile.NamedTemporaryFile(mode="w", dir=fixture.parent, suffix=".yaml") as ephemeral:
+                  yaml.safe_dump(settings, ephemeral)
+                  ephemeral.flush()
+                  try:
+                      run(
+                          f"TrueNAS ci.py using {fixture.name} and transient credentials",
+                          sys.executable, ".github/scripts/ci.py", "--train", "community", "--app", "mashina",
+                          "--test-file", Path(ephemeral.name).name, "--skip-metadata",
+                      )
+                      manifest = yaml.safe_load(rendered.read_text())
+                      service = manifest["services"]["mashina"]
+                      assert service["user"] == "{user}:{group}".format(**settings["run_as"])
+                      assert service["read_only"] and service["cap_drop"] == ["ALL"]
+                      assert service["tmpfs"] == ["/tmp:gid={group},mode=0700,size=134217728,uid={user}".format(**settings["run_as"])]
+                      assert service["environment"]["MASHINA_PORT"] == str(port)
+                      assert service["environment"]["MASHINA_BOOTSTRAP_TOKEN"] == code
+                      assert code not in str(manifest["x-notes"]) + str(manifest["x-portals"])
+                      assert (service.get("network_mode") == "host") == settings["network"]["host_network"]
+                      assert "/api/v1/health" in str(service["healthcheck"]["test"])
+                      assert str(port) in str(service["healthcheck"]["test"])
+                      run("Start the rendered Compose project", *compose, "up", "-d", "--wait", "--wait-timeout", "120")
+                      try:
+                          assert request("health")["version"] == "1.23.0"
+                          assert request("setup") == {"required": True, "method": "installer"}
+                          owner = {"username": "qa-owner", "password": password}
+                          setup = {**owner, "bootstrap_token": code}
+                          request("setup", owner, 403)
+                          request("setup", setup, 403, browser_origin="https://invalid.example")
+                          assert request("setup", setup)["is_admin"] is True
+                          request("setup", setup, 409)
+                          run("Recreate MASHINA on the same volume", *compose, "up", "-d", "--force-recreate",
+                              "--wait", "--wait-timeout", "120")
+                          run("Verify private tmpfs after recreation", *compose, "exec", "-T", "mashina",
+                              "/app/.venv/bin/python", "-c",
+                              "import os, stat, tempfile; s = os.stat('/tmp'); "
+                              "assert (s.st_uid, s.st_gid, stat.S_IMODE(s.st_mode)) == (os.getuid(), os.getgid(), 0o700); "
+                              "f = tempfile.TemporaryFile(dir='/tmp'); f.write(bytes(4096)); f.close()")
+                          assert request("setup") == {"required": False}
+                          request("setup", setup, 409)
+                          assert request("login", owner)["is_admin"] is True
+                          print(f"{fixture.name}: UID/GID, port, health, setup, origin, cookies and restart passed", flush=True)
+                      finally:
+                          run("Stop isolated test project", *compose, "down", "--volumes")
+                  finally:
+                      rendered.unlink(missing_ok=True)
+
+
+          def main():
+              if not __debug__:
+                  raise SystemExit("Tests require Python assertions")
+              os.umask(0o077)
+              base = Path("ix-dev/community/mashina")
+              tag = yaml.safe_load((base / "ix_values.yaml").read_text())["images"]["image"]
+              assert tag["repository"] == "ghcr.io/kosavan/mashina"
+              assert tag["tag"] == "1.23.0"
+              run("Validate all catalog ports", sys.executable, ".github/scripts/port_validation.py")
+              run("Check metadata with the official renderer", sys.executable, ".github/scripts/check_metadata.py",
+                  "--train", "community", "--app", "mashina")
+              for name in ("basic-values.yaml", "host-network-values.yaml"):
+                  check_install(base / "templates/test_values" / name, base)
+              print("Both TrueNAS variants passed")
+
+
+          if __name__ == "__main__":
+              main()
+          PY
